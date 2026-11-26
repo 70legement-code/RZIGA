@@ -1,0 +1,141 @@
+
+name: Windows 2022 + Tailscale RDP
+
+on:
+  workflow_dispatch:
+
+jobs:
+  secure-rdp:
+    runs-on: windows-2022
+    timeout-minutes: 350
+
+    steps:
+      - name: Configure RDP
+        shell: pwsh
+        run: |
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+            -Name fDenyTSConnections -Value 0
+
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name UserAuthentication -Value 1
+
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+
+          Set-Service TermService -StartupType Automatic
+          Start-Service TermService
+
+      - name: Create RDP User
+        shell: pwsh
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          if (-not $env:RDP_PASSWORD) {
+            throw "Add RDP_PASSWORD to GitHub Secrets"
+          }
+
+          $securePass = ConvertTo-SecureString `
+            $env:RDP_PASSWORD -AsPlainText -Force
+
+          if (-not (Get-LocalUser -Name "RDP" `
+              -ErrorAction SilentlyContinue)) {
+            New-LocalUser -Name "RDP" `
+              -Password $securePass `
+              -AccountNeverExpires
+          }
+
+          Add-LocalGroupMember -Group "Administrators" `
+            -Member "RDP" -ErrorAction SilentlyContinue
+
+          Add-LocalGroupMember -Group "Remote Desktop Users" `
+            -Member "RDP" -ErrorAction SilentlyContinue
+
+      - name: Install Tailscale
+        shell: pwsh
+        run: |
+          $url = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $file = "$env:TEMP\tailscale.msi"
+
+          Invoke-WebRequest $url -OutFile $file
+
+          Start-Process msiexec.exe `
+            -ArgumentList "/i `"$file`" /quiet /norestart" `
+            -Wait
+
+          Remove-Item $file -Force
+
+      - name: Connect Tailscale
+        shell: pwsh
+        env:
+          TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+        run: |
+          if (-not $env:TS_AUTHKEY) {
+            throw "TAILSCALE_AUTHKEY is missing"
+          }
+
+          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+
+          & $ts up `
+            --authkey=$env:TS_AUTHKEY `
+            --hostname="gh-rdp-$env:GITHUB_RUN_ID" `
+            --accept-dns=true
+
+          $ip = $null
+
+          for ($i = 0; $i -lt 30; $i++) {
+            $ip = (& $ts ip -4 | Select-Object -First 1)
+
+            if ($ip) { break }
+
+            Start-Sleep -Seconds 5
+          }
+
+          if (-not $ip) {
+            throw "Tailscale IP unavailable"
+          }
+
+          "TAILSCALE_IP=$ip" >> $env:GITHUB_ENV
+
+      - name: Verify RDP
+        shell: pwsh
+        run: |
+          $result = Test-NetConnection `
+            -ComputerName $env:TAILSCALE_IP `
+            -Port 3389
+
+          if (-not $result.TcpTestSucceeded) {
+            throw "RDP connection test failed"
+          }
+
+          Write-Host "RDP IP: $env:TAILSCALE_IP"
+          Write-Host "Username: RDP"
+
+      - name: Keep RDP Alive
+        shell: pwsh
+        run: |
+          Write-Host "=========================="
+          Write-Host "RDP SERVER READY"
+          Write-Host "IP: $env:TAILSCALE_IP"
+          Write-Host "Username: RDP"
+          Write-Host "Password: GitHub Secret"
+          Write-Host "=========================="
+
+          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+
+          while ($true) {
+            $service = Get-Service TermService
+
+            if ($service.Status -ne "Running") {
+              Start-Service TermService
+            }
+
+            $status = (& $ts status 2>&1 | Out-String)
+
+            if ($status -match "NeedsLogin|Stopped") {
+              Write-Host "Tailscale connection needs attention"
+            }
+
+            Write-Host "[$(Get-Date)] RDP Active"
+            Start-Sleep -Seconds 60
+          }
